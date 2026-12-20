@@ -1,0 +1,25 @@
+# Controlla il metodo stesso: sintassi dei workflow e prove della pubblicazione automatica.
+name: controlla
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  controlla:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sintassi dei workflow e degli script
+        run: |
+          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          ./actionlint .github/workflows/*.yml modelli/*.yml
+          shellcheck strumenti/*.sh modelli/*.sh
+      - name: Prove della pubblicazione automatica
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 -m unittest discover -s prove -v

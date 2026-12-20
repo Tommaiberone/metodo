@@ -1,0 +1,276 @@
+# Pubblicazione automatica condivisa (REGOLE-COMUNI.md, «Pubblicazione automatica»).
+#
+# Ogni repo la richiama con un file corto in .github/workflows/ (modello: modelli/pubblicazione-automatica.yml).
+# Parte solo se l'ultimo commit del ramo contiene il marcatore. Rifiuta ciò che richiede una persona, prova l'unione
+# con il ramo principale, esegue il controllo del repo, unisce, chiede la pubblicazione al workflow del repo,
+# controlla il sito vero e annulla tutto se non sta bene. Alla fine toglie il ramo.
+#
+# Gli script passati come input girano con bash -euo pipefail, nella cartella del repo.
+name: pubblica
+
+on:
+  workflow_call:
+    inputs:
+      ramo-principale:
+        description: Il ramo che va online (main o master).
+        type: string
+        default: main
+      marcatore:
+        description: Testo che l'ultimo commit deve contenere perché si pubblichi.
+        type: string
+        default: '[pubblica]'
+      protetti:
+        description: >-
+          Espressione regolare (grep -E) dei file che solo una persona può cambiare, oltre a quelli comuni
+          (.github/, .claude/, CLAUDE.md, AGENTS.md, REGOLE-COMUNI.md, scripts/controlla.*, .env).
+        type: string
+        default: ''
+      ammessi:
+        description: Se indicata, possono cambiare solo i file che la rispettano (grep -E).
+        type: string
+        default: ''
+      prove:
+        description: Cartelle o schemi delle prove, separati da spazi. Cancellarne un file fa rifiutare. Vuoto = nessuno.
+        type: string
+        default: tests
+      solo-documenti:
+        description: File che non richiedono controlli né pubblicazione (grep -E). Se cambiano solo questi, si unisce e basta.
+        type: string
+        default: '^(docs/|REGISTRO\.md$)'
+      rifiuti-extra:
+        description: >-
+          Script bash con altri motivi di rifiuto. Può usare refuse "motivo", $BASE (ramo principale prima
+          dell'unione) e HEAD (l'unione).
+        type: string
+        default: ''
+      node:
+        description: Versione di Node da installare (vuoto = nessuna).
+        type: string
+        default: ''
+      pnpm:
+        description: Versione di pnpm da installare (vuoto = nessuna).
+        type: string
+        default: ''
+      python:
+        description: Versione di Python da installare (vuoto = quella del sistema).
+        type: string
+        default: ''
+      uv:
+        description: Installa uv.
+        type: boolean
+        default: false
+      controlla:
+        description: Script bash con installazione e controlli. Di norma solo bash scripts/controlla.sh, il comando scritto nel CLAUDE.md.
+        type: string
+        required: true
+      workflow-pubblicazione:
+        description: Il workflow del repo che pubblica. Deve accettare workflow_dispatch.
+        type: string
+        required: true
+      parametri-pubblicazione:
+        description: Parametri in più per gh workflow run, per esempio -f publish_to_play_store=false
+        type: string
+        default: ''
+      controllo-dal-vivo:
+        description: >-
+          Script bash che controlla il sito vero dopo la pubblicazione. Funzioni: get URL (scarica, fallisce se non
+          risponde), dom URL (la pagina dopo JavaScript, con Chrome), trova URL TESTO e trova_dom URL TESTO (falliscono
+          se il testo manca). Gira con set -eu ma senza pipefail: get URL | grep -q non fallisce per errore quando
+          grep si ferma presto.
+        type: string
+        required: true
+      messaggio-unione:
+        description: Seconda parte del messaggio del commit di unione.
+        type: string
+        default: passata settimanale, controlli superati
+
+permissions:
+  contents: read
+
+jobs:
+  controlla:
+    name: Controlla
+    if: contains(github.event.head_commit.message, inputs.marcatore)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      base: ${{ steps.unione.outputs.base }}
+      pubblica: ${{ steps.unione.outputs.pubblica }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Unisce in prova al ramo principale
+        id: unione
+        env:
+          PRINCIPALE: ${{ inputs.ramo-principale }}
+          SOLO_DOCUMENTI: ${{ inputs.solo-documenti }}
+        run: |
+          set -euo pipefail
+          git config user.name 'controllo-passata'
+          git config user.email 'controllo-passata@users.noreply.github.com'
+          BASE=$(git rev-parse "origin/$PRINCIPALE")
+          git checkout -q --detach "$BASE"
+          git merge --no-ff --no-edit "$GITHUB_SHA"
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          git diff --name-only "$BASE" HEAD > "$RUNNER_TEMP/cambiati"
+          if grep -qvE "$SOLO_DOCUMENTI" "$RUNNER_TEMP/cambiati"; then echo pubblica=true; else echo pubblica=false; fi >> "$GITHUB_OUTPUT"
+          echo "File cambiati:"; cat "$RUNNER_TEMP/cambiati"
+
+      - name: Rifiuta ciò che richiede una persona
+        env:
+          BASE: ${{ steps.unione.outputs.base }}
+          PROTETTI: ${{ inputs.protetti }}
+          AMMESSI: ${{ inputs.ammessi }}
+          PROVE: ${{ inputs.prove }}
+          RIFIUTI_EXTRA: ${{ inputs.rifiuti-extra }}
+        run: |
+          set -euo pipefail
+          STOP=0
+          refuse() { echo "::error::$1"; STOP=1; }
+          riga() { tr '\n' ' ' <<< "$1"; }
+          CAMBIATI="$RUNNER_TEMP/cambiati"
+          COMUNI='^\.github/|^\.claude/|^(CLAUDE|AGENTS|REGOLE-COMUNI)\.md$|^scripts/controlla\.|(^|/)\.env'
+          TROVATI=$(grep -E "${COMUNI}${PROTETTI:+|$PROTETTI}" "$CAMBIATI" || true)
+          [ -z "$TROVATI" ] || refuse "File che solo una persona può cambiare: $(riga "$TROVATI")"
+          if [ -n "$AMMESSI" ]; then
+            FUORI=$(grep -vE "$AMMESSI" "$CAMBIATI" || true)
+            [ -z "$FUORI" ] || refuse "File fuori dalle cartelle ammesse: $(riga "$FUORI")"
+          fi
+          if [ -n "$PROVE" ]; then
+            # set -f: gli schemi vanno a git così come sono, non espansi dalla shell
+            # shellcheck disable=SC2086
+            CANCELLATE=$(set -f; git diff --name-only --diff-filter=D "$BASE" HEAD -- $PROVE)
+            [ -z "$CANCELLATE" ] || refuse "Prove cancellate: $(riga "$CANCELLATE")"
+          fi
+          if [ -n "$RIFIUTI_EXTRA" ]; then eval "$RIFIUTI_EXTRA"; fi
+          exit "$STOP"
+
+      - if: steps.unione.outputs.pubblica == 'true' && inputs.python != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python }}
+      - if: steps.unione.outputs.pubblica == 'true' && inputs.uv
+        uses: astral-sh/setup-uv@v6
+      - if: steps.unione.outputs.pubblica == 'true' && inputs.pnpm != ''
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ inputs.pnpm }}
+      - if: steps.unione.outputs.pubblica == 'true' && inputs.node != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node }}
+
+      - name: Controllo del repo
+        if: steps.unione.outputs.pubblica == 'true'
+        env:
+          CONTROLLA: ${{ inputs.controlla }}
+        run: bash -euo pipefail -c "$CONTROLLA"
+
+  pubblica:
+    name: Unisce e pubblica
+    needs: controlla
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASE: ${{ needs.controlla.outputs.base }}
+      DA_PUBBLICARE: ${{ needs.controlla.outputs.pubblica }}
+      RAMO: ${{ github.ref_name }}
+      PRINCIPALE: ${{ inputs.ramo-principale }}
+      WORKFLOW: ${{ inputs.workflow-pubblicazione }}
+      PARAMETRI: ${{ inputs.parametri-pubblicazione }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Se il ramo principale si è mosso dopo i controlli il push fallisce: non esce nulla di non provato.
+      - name: Unisce al ramo principale
+        id: unito
+        env:
+          MESSAGGIO: ${{ inputs.messaggio-unione }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -q -B "$PRINCIPALE" "$BASE"
+          git merge --no-ff "$GITHUB_SHA" -m "Unisce $RAMO: $MESSAGGIO"
+          git push origin "$PRINCIPALE"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Un push fatto con questo token non avvia altri workflow: la pubblicazione va chiesta.
+      - name: Pubblica
+        id: pubblicazione
+        if: env.DA_PUBBLICARE == 'true'
+        continue-on-error: true
+        env:
+          SHA: ${{ steps.unito.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # PARAMETRI senza virgolette: sono più parole
+          # shellcheck disable=SC2086
+          gh workflow run "$WORKFLOW" --ref "$PRINCIPALE" $PARAMETRI
+          RUN=
+          for _ in $(seq 30); do
+            RUN=$(gh run list --workflow "$WORKFLOW" --event workflow_dispatch --limit 5 --json databaseId,headSha \
+              -q "[.[]|select(.headSha==\"$SHA\")][0].databaseId // empty")
+            [ -z "$RUN" ] || break
+            sleep 4
+          done
+          [ -n "$RUN" ] || { echo "::error::La pubblicazione non è partita."; exit 1; }
+          gh run watch "$RUN" --exit-status --interval 15 > /dev/null
+
+      - name: Controlla il sito vero
+        id: vivo
+        if: env.DA_PUBBLICARE == 'true' && steps.pubblicazione.outcome == 'success'
+        continue-on-error: true
+        env:
+          CONTROLLO: ${{ inputs.controllo-dal-vivo }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/vivo.sh" <<'FINE'
+          set -eu
+          # get scarica prima in un file: se chi legge si ferma presto, curl non lo prende per un errore da ritentare
+          get() { local f; f=$(mktemp); curl -fsS --retry 5 --retry-delay 6 --retry-all-errors -o "$f" "$1" && cat "$f"; }
+          dom() { google-chrome --headless=new --no-sandbox --disable-gpu --virtual-time-budget=20000 --dump-dom "$1" 2> /dev/null; }
+          trova() { local f; f=$(mktemp); get "$1" > "$f"; grep -qF -- "$2" "$f" || { echo "::error::Manca «$2» in $1"; return 1; }; }
+          trova_dom() { local f; f=$(mktemp); dom "$1" > "$f"; grep -qF -- "$2" "$f" || { echo "::error::Manca «$2» in $1 (dopo JavaScript)"; return 1; }; }
+          FINE
+          printf '%s\n' "$CONTROLLO" >> "$RUNNER_TEMP/vivo.sh"
+          bash "$RUNNER_TEMP/vivo.sh"
+
+      - name: Torna indietro se il sito non sta bene
+        if: env.DA_PUBBLICARE == 'true' && (steps.pubblicazione.outcome != 'success' || steps.vivo.outcome != 'success')
+        env:
+          UNITO: ${{ steps.unito.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git pull --ff-only origin "$PRINCIPALE"
+          git revert -m 1 --no-edit "$UNITO"
+          git push origin "$PRINCIPALE"
+          # shellcheck disable=SC2086
+          gh workflow run "$WORKFLOW" --ref "$PRINCIPALE" $PARAMETRI
+          echo "::error::Pubblicato e poi annullato: la pubblicazione o il controllo del sito non sono riusciti."
+          exit 1
+
+      - name: Toglie il ramo già unito
+        run: git push --force-with-lease="refs/heads/$RAMO:$GITHUB_SHA" origin ":refs/heads/$RAMO" || true
+
+      - name: Riassunto
+        if: always()
+        env:
+          PUBBLICAZIONE: ${{ steps.pubblicazione.outcome }}
+          VIVO: ${{ steps.vivo.outcome }}
+          UNIONE: ${{ steps.unito.outcome }}
+        run: |
+          if [ "$UNIONE" != success ]; then ESITO="non unito: il ramo principale si è mosso o l'unione non è riuscita"
+          elif [ "$DA_PUBBLICARE" != true ]; then ESITO="unito; solo documenti, niente da pubblicare"
+          elif [ "$PUBBLICAZIONE" = success ] && [ "$VIVO" = success ]; then ESITO="online"
+          else ESITO="pubblicato e annullato (pubblicazione: $PUBBLICAZIONE, sito: $VIVO)"; fi
+          echo "### $RAMO: $ESITO" >> "$GITHUB_STEP_SUMMARY"

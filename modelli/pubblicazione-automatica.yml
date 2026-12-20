@@ -1,0 +1,33 @@
+# Pubblica da sola la passata settimanale finita (REGOLE-COMUNI.md, «Pubblicazione automatica»).
+# Tutta la logica è nel repo metodo; qui solo ciò che cambia da progetto a progetto.
+name: pubblicazione automatica
+
+on:
+  push:
+    branches: ['routine/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pubblicazione automatica
+  cancel-in-progress: false
+
+jobs:
+  pubblica:
+    uses: Tommaiberone/metodo/.github/workflows/pubblica.yml@v1
+    permissions:
+      contents: write
+      actions: write
+    with:
+      # ramo-principale: master                     # se non è main
+      protetti: '^infra/|^(package\.json|pnpm-lock\.yaml)$'   # oltre a quelli comuni
+      # ammessi: '^(src/sito/|docs/)'               # se solo alcune cartelle possono cambiare da sole
+      # prove: tests                                # cartelle delle prove (predefinito: tests)
+      node: '22'
+      pnpm: '10'
+      controlla: bash scripts/controlla.sh
+      workflow-pubblicazione: deploy.yml            # il workflow che pubblica, con workflow_dispatch
+      controllo-dal-vivo: |
+        SITO=https://esempio.it
+        get "$SITO/" | grep -q '<h1'
